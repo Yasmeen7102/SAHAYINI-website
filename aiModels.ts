@@ -13,9 +13,9 @@
 //
 // Run `npm run check:ai` to confirm which of these your own API key can actually use.
 export const DEFAULT_MODEL_CHAIN: readonly string[] = [
-  'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
 ];
 
 // Optional GEMINI_MODEL (env) is tried first; the verified chain always follows it as fallback.
