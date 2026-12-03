@@ -54,6 +54,17 @@ app.get('/api/health', (req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
   });
 });
+// Temporary diagnostic: check Render's outbound public IP
+app.get('/api/diagnostic-ip', async (req: Request, res: Response) => {
+  try {
+    const url = 'https:' + '/' + '/' + 'api.ipify.org?format=json';
+    const response = await fetch(url);
+    const data = await response.json();
+    res.json({ outboundIp: data.ip });
+  } catch {
+    res.status(500).json({ error: 'Could not determine outbound IP' });
+  }
+});
 
 // Rejects if a promise takes too long so a stalled AI call never hangs the app.
 const envInt = (name: string, fallback: number) => {
