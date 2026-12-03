@@ -1,10 +1,17 @@
 import express, { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
+import OpenAI from 'openai';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import dotenv from 'dotenv';
 import { buildModelChain } from './aiModels';
-import { createChatEngine, collectChat, pipeChatStream, ChatEngineError } from './chatEngine';
+import {
+  createChatEngine,
+  collectChat,
+  pipeChatStream,
+  ChatEngineError,
+  type ChatEngineEvent,
+} from './chatEngine';
 import { analyzeScamLocally, maxRisk, localExplanation, SCAM_SAFETY_STEPS, ScamRisk } from './src/utils/scamHeuristics';
 
 dotenv.config();
@@ -29,7 +36,13 @@ const ai = apiKey
       },
     })
   : null;
+// OpenAI is the primary provider for Ask SAHAYINI.
+const rawOpenAIKey = (process.env.OPENAI_API_KEY || '').trim();
+const openai = rawOpenAIKey
+  ? new OpenAI({ apiKey: rawOpenAIKey })
+  : null;
 
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-6-luna';
 // Ordered chain of verified, stable Flash models (see aiModels.ts). GEMINI_MODEL, if set, is tried first.
 const MODEL_CHAIN = buildModelChain(process.env.GEMINI_MODEL);
 const PRIMARY_MODEL = MODEL_CHAIN[0];
@@ -57,8 +70,7 @@ app.get('/api/health', (req: Request, res: Response) => {
 // Temporary diagnostic: check Render's outbound public IP
 app.get('/api/diagnostic-ip', async (req: Request, res: Response) => {
   try {
-    const url = 'https:' + '/' + '/' + 'api.ipify.org?format=json';
-    const response = await fetch(url);
+    const response = await fetch("https:" + "/" + "/api.ipify.org?format=json");
     const data = await response.json();
     res.json({ outboundIp: data.ip });
   } catch {
@@ -340,9 +352,118 @@ function buildChatContents(history: unknown, message: string) {
   return turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] }));
 }
 
+async function* streamChatWithFallback(params: {
+  contents: unknown;
+  systemInstruction: string;
+}): AsyncGenerator<ChatEngineEvent> {
+  // OpenAI is the primary provider for Ask SAHAYINI.
+  let openAiFailureCode: AiErrorCode = 'unknown';
+
+  if (openai) {
+    let producedText = false;
+    const started = Date.now();
+    let firstTextMs = 0;
+
+    try {
+      const turns = params.contents as Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text: string }>;
+      }>;
+
+      const input = turns.map((turn) => ({
+        role: turn.role === 'model' ? 'assistant' as const : 'user' as const,
+        content: turn.parts.map((part) => part.text).join('\n'),
+      }));
+
+      const stream = await openai.responses.create(
+        {
+          model: OPENAI_MODEL,
+          instructions: params.systemInstruction,
+          input,
+          max_output_tokens: 1200,
+          stream: true,
+        },
+        { signal: AbortSignal.timeout(AI_ATTEMPT_TIMEOUT_MS) }
+      );
+
+      for await (const event of stream) {
+        if (event.type === 'response.output_text.delta') {
+          if (!producedText) {
+            producedText = true;
+            firstTextMs = Date.now() - started;
+          }
+
+          yield { type: 'delta', text: event.delta };
+        }
+
+        if (event.type === 'response.failed') {
+          const failed = event as unknown as {
+            response?: { error?: { message?: string } };
+          };
+
+          throw new Error(
+            failed.response?.error?.message || 'OpenAI response failed'
+          );
+        }
+
+        if (event.type === 'response.incomplete') {
+          throw new Error('OpenAI response was incomplete');
+        }
+      }
+
+      if (!producedText) {
+        throw Object.assign(new Error('OpenAI returned an empty answer'), {
+          aiCode: 'empty' as AiErrorCode,
+        });
+      }
+
+      yield {
+        type: 'done',
+        model: OPENAI_MODEL,
+        attempts: 1,
+        firstTextMs,
+        totalMs: Date.now() - started,
+      };
+
+      return;
+    } catch (error) {
+      openAiFailureCode =
+        (error as { aiCode?: AiErrorCode }).aiCode ??
+        classifyAiError(error);
+
+      console.warn(
+        `[chat] OpenAI failed before completion (code=${openAiFailureCode}, partial=${producedText})`
+      );
+
+      // Do not switch providers after sending part of an answer.
+      if (producedText) {
+        throw new ChatEngineError(openAiFailureCode, 1, true);
+      }
+    }
+  }
+
+  // Gemini is the fallback provider.
+  if (chatEngine) {
+    yield* chatEngine.stream({
+      contents: params.contents,
+      systemInstruction: params.systemInstruction,
+    });
+    return;
+  }
+
+  throw new ChatEngineError(
+    openai ? openAiFailureCode : 'no_api_key',
+    1,
+    false
+  );
+}
+
 app.post('/api/chat', async (req: Request, res: Response) => {
-  const fail = (code: AiErrorCode | 'empty_message' | 'message_too_long', status: number, detail: string) =>
-    res.status(status).json({ error: code, message: detail });
+  const fail = (
+    code: AiErrorCode | 'empty_message' | 'message_too_long',
+    status: number,
+    detail: string
+  ) => res.status(status).json({ error: code, message: detail });
 
   try {
     const { message, language, history } = req.body || {};
@@ -350,49 +471,98 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     if (typeof message !== 'string' || !message.trim()) {
       return fail('empty_message', 400, 'Please type a question.');
     }
+
     if (message.length > MAX_CHAT_CHARS) {
-      return fail('message_too_long', 400, `Please keep your question under ${MAX_CHAT_CHARS} characters.`);
-    }
-    if (!ai || !chatEngine) {
-      return fail('no_api_key', AI_ERROR_HTTP.no_api_key, AI_ERROR_DETAIL.no_api_key);
+      return fail(
+        'message_too_long',
+        400,
+        `Please keep your question under ${MAX_CHAT_CHARS} characters.`
+      );
     }
 
-    // Whitelist the language so user input can never be injected into the system prompt.
-    const langKey = typeof language === 'string' && LANGUAGE_DISPLAY_NAMES[language.toLowerCase()]
-      ? language.toLowerCase()
-      : 'en';
+    // Continue if either OpenAI or Gemini is configured.
+    if (!openai && (!ai || !chatEngine)) {
+      return fail(
+        'no_api_key',
+        AI_ERROR_HTTP.no_api_key,
+        AI_ERROR_DETAIL.no_api_key
+      );
+    }
+
+    // Whitelist the language to protect the system prompt.
+    const langKey =
+      typeof language === 'string' &&
+      LANGUAGE_DISPLAY_NAMES[language.toLowerCase()]
+        ? language.toLowerCase()
+        : 'en';
+
     const targetLangName = LANGUAGE_DISPLAY_NAMES[langKey];
 
     const contents = buildChatContents(history, message.trim());
     const systemInstruction = buildChatSystemInstruction(targetLangName);
     const wantsStream = req.body?.stream === true;
-    const gen = chatEngine!.stream({ contents, systemInstruction });
+
+    // OpenAI first; Gemini is used if OpenAI fails before producing text.
+    const gen = streamChatWithFallback({
+      contents,
+      systemInstruction,
+    });
+
     let clientGone = false;
+
     res.on('close', () => {
       clientGone = true;
     });
 
     try {
       if (!wantsStream) {
-        // Plain JSON (same response shape as before).
         const { text, model, attempts } = await collectChat(gen);
-        return res.json({ reply: text, source: 'gemini', model, attempts });
+        const source = model === OPENAI_MODEL ? 'openai' : 'gemini';
+
+        return res.json({
+          reply: text,
+          source,
+          model,
+          attempts,
+        });
       }
-      // Streaming: any failure before the first words comes back here and is answered as a normal JSON error.
-      const out = await pipeChatStream(res, gen, () => clientGone, (line) => console.log(line));
+
+      // Preserve the existing streaming response format.
+      const out = await pipeChatStream(
+        res,
+        gen,
+        () => clientGone,
+        (line) => console.log(line)
+      );
+
       if (out.ok) return;
+
       const code = out.code as AiErrorCode;
-      return fail(code, AI_ERROR_HTTP[code] ?? 502, AI_ERROR_DETAIL[code] ?? AI_ERROR_DETAIL.unknown);
+
+      return fail(
+        code,
+        AI_ERROR_HTTP[code] ?? 502,
+        AI_ERROR_DETAIL[code] ?? AI_ERROR_DETAIL.unknown
+      );
     } catch (err) {
-      const code = ((err as ChatEngineError).code ?? classifyAiError(err)) as AiErrorCode;
+      const code = (
+        (err as ChatEngineError).code ?? classifyAiError(err)
+      ) as AiErrorCode;
+
       if (res.headersSent) return res.end();
-      return fail(code, AI_ERROR_HTTP[code] ?? 502, AI_ERROR_DETAIL[code] ?? AI_ERROR_DETAIL.unknown);
+
+      return fail(
+        code,
+        AI_ERROR_HTTP[code] ?? 502,
+        AI_ERROR_DETAIL[code] ?? AI_ERROR_DETAIL.unknown
+      );
     }
   } catch (error) {
     logAiError('chat', error);
     return fail('unknown', 500, AI_ERROR_DETAIL.unknown);
   }
 });
+
 
 // Scam Analysis endpoint
 app.post('/api/analyze-scam', async (req: Request, res: Response) => {
