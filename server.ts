@@ -21,6 +21,30 @@ const port = parseInt(process.env.PORT || '3000', 10);
 
 app.use(express.json());
 
+// Allow the installed Capacitor Android app to access the Render API.
+const allowedOrigins = new Set([
+  'https:' + '/' + '/localhost',
+  'http:' + '/' + '/localhost',
+  'capacitor:' + '/' + '/localhost',
+]);
+
+app.use((req: Request, res: Response, next) => {
+  const origin = req.headers.origin;
+
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+
+  next();
+});
+
 // Initialize Google GenAI SDK if a real API key is present (server-side only; never sent to the browser).
 // The .env.example placeholder is treated as "missing" so it can't masquerade as a real key.
 const PLACEHOLDER_KEYS = new Set(['', 'MY_GEMINI_API_KEY', 'YOUR_API_KEY', 'YOUR_GEMINI_API_KEY']);
